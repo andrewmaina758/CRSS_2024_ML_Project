@@ -1,7 +1,5 @@
-import pandas as pd
-
-url = "YOUR_RAW_CSV_URL"
-crash_data = pd.read_csv(https://github.com/andrewmaina758/CRSS_2024_ML_Project/blob/main/Validation_Metrics_and_Baselines.ipynb)
+url = "https://raw.githubusercontent.com/andrewmaina758/CRSS_2024_ML_Project/main/<your_file>.csv"
+crash_data = pd.read_csv(url)
 
 import numpy as np
 import pandas as pd
