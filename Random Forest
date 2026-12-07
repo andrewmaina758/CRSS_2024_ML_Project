@@ -1,4 +1,7 @@
-crash_data = https://github.com/andrewmaina758/CRSS_2024_ML_Project/blob/main/Validation_Metrics_and_Baselines.ipynb
+import pandas as pd
+
+url = "YOUR_RAW_CSV_URL"
+crash_data = pd.read_csv(https://github.com/andrewmaina758/CRSS_2024_ML_Project/blob/main/Validation_Metrics_and_Baselines.ipynb)
 
 import numpy as np
 import pandas as pd
