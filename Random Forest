@@ -1,244 +1,364 @@
-url = "https://raw.githubusercontent.com/andrewmaina758/CRSS_2024_ML_Project/main/<your_file>.csv"
+# CELL 0
+import pandas as pd
+url = "https://raw.githubusercontent.com/andrewmaina758/CRSS_2024_ML_Project/main/data/cleaned_crashes.csv"
 crash_data = pd.read_csv(url)
+print(crash_data.shape)
+print(crash_data.columns.tolist())
+crash_data.head()
 
+
+# CELL 1
+import itertools
+import random
 import numpy as np
 import pandas as pd
+import matplotlib.pyplot as plt
 
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
+from sklearn.model_selection import train_test_split, StratifiedKFold, GroupKFold
+from sklearn.metrics import (
+    brier_score_loss, roc_auc_score, average_precision_score,
+    precision_score, recall_score, f1_score, confusion_matrix,
+)
 
-FOREST_SETTINGS = [
-    {
-        "n_estimators": 80,
-        "max_depth": 10,
-        "min_samples_leaf": 40
-    },
-    {
-        "n_estimators": 120,
-        "max_depth": 18,
-        "min_samples_leaf": 20
-    },
+SEED = 678
+N_SETTINGS = 4
+
+CONTEXT = [
+    "MONTH", "DAY_WEEK", "HOUR", "LGT_COND", "WEATHER",
+    "RELJCT2", "TYP_INT", "WRK_ZONE", "VE_FORMS", "PVH_INVL",
 ]
+VEHICLE_PERSON = [
+    "max_posted_mph", "speed_limit_unknown", "speed_limit_special",
+    "wet_or_water", "snow_ice_or_slush", "curve",
+    "motorcycle", "large_truck", "oldest_model_year", "model_year_unknown",
+    "pedestrian", "pedalcyclist",
+    "youngest_driver_age", "oldest_driver_age", "driver_age_status",
+    "unknown_occupant_role",
+]
+COMBINED = CONTEXT + VEHICLE_PERSON
+NUMERIC_CONTEXT = ["VE_FORMS", "PVH_INVL"]
+NUMERIC_COMBINED = NUMERIC_CONTEXT + [
+    "max_posted_mph", "oldest_model_year",
+    "youngest_driver_age", "oldest_driver_age",
+]
+FEATURE_SETS = {"context": CONTEXT, "combined": COMBINED}
+NUMERIC = {"context": NUMERIC_CONTEXT, "combined": NUMERIC_COMBINED}
 
+assert len(CONTEXT) == 10 and len(COMBINED) == 26
+assert "MAX_SEV" not in COMBINED and "injury_involved" not in COMBINED
+
+cat_cols = [c for c in COMBINED if c not in NUMERIC_COMBINED]
+crash_data[cat_cols] = crash_data[cat_cols].astype(str)
+
+development, test = train_test_split(
+    crash_data, test_size=0.20,
+    stratify=crash_data["injury_involved"], random_state=SEED)
+development = development.sort_values("CASENUM")
+test = test.sort_values("CASENUM")
+
+folds = pd.Series(0, index=development.index)
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+for k, (_, val_idx) in enumerate(
+        skf.split(development, development["injury_involved"]), start=1):
+    folds.iloc[val_idx] = k
+
+
+def weighted_brier(y, p, w):
+    return brier_score_loss(y, p, sample_weight=w)
+
+
+print(development.shape, test.shape)
+print("unweighted injury rate:", development["injury_involved"].mean())
+print("weighted injury rate:  ",
+      np.average(development["injury_involved"], weights=development["WEIGHT"]))
+print(folds.value_counts().sort_index())
+print(development[NUMERIC_COMBINED].describe().T[["count", "min", "max"]])
+print(development[NUMERIC_COMBINED].isna().sum())
+
+
+# CELL 2
 def make_random_forest(features, numeric_features, settings):
-
-    numeric = [
-        column for column in features
-        if column in numeric_features
-    ]
-
-    categorical = [
-        column for column in features
-        if column not in numeric
-    ]
-
+    numeric = [c for c in features if c in numeric_features]
+    categorical = [c for c in features if c not in numeric]
     prepare = ColumnTransformer([
-        (
-            "numeric",
-            SimpleImputer(
-                strategy="median",
-                keep_empty_features=True
-            ),
-            numeric,
-        ),
-        (
-            "categorical",
-            OneHotEncoder(
-                handle_unknown="ignore",
-                sparse_output=False,
-                dtype=np.float32,
-            ),
-            categorical,
-        ),
+        ("numeric",
+         SimpleImputer(strategy="median", keep_empty_features=True),
+         numeric),
+        ("categorical",
+         OneHotEncoder(handle_unknown="ignore", sparse_output=False,
+                       dtype=np.float32),
+         categorical),
     ])
+    forest = RandomForestClassifier(random_state=SEED, n_jobs=-1, **settings)
+    return Pipeline([("prepare", prepare), ("classifier", forest)])
 
-    forest = RandomForestClassifier(
-        max_features="sqrt",
-        random_state=SEED,
-        n_jobs=-1,
-        **settings,
-    )
 
-    model = Pipeline([
-        ("prepare", prepare),
-        ("classifier", forest),
-    ])
+FULL_GRID = [
+    {"n_estimators": n, "max_depth": d,
+     "min_samples_leaf": leaf, "max_features": m}
+    for n, d, leaf, m in itertools.product(
+        [100], [8, 12, 18, None], [10, 20, 40], ["sqrt", 0.3])
+]
+TEAM_SETTINGS = [
+    {"n_estimators": 80, "max_depth": 10, "min_samples_leaf": 40},
+    {"n_estimators": 120, "max_depth": 18, "min_samples_leaf": 20},
+]
+GRID = TEAM_SETTINGS + random.Random(SEED).sample(FULL_GRID, N_SETTINGS)
+print(len(FULL_GRID), "possible settings; trying", len(GRID))
 
-    return model
 
-FEATURE_SETS = {
-    "context": CONTEXT,
-    "combined": COMBINED,
-}
-
-rf_trials = []
-rf_oof = {}
-rf_fold_scores = []
+# CELL 3
+rf_trials, rf_oof, rf_fold_scores = [], {}, []
 
 for feature_name, features in FEATURE_SETS.items():
+    for s_id, settings in enumerate(GRID):
+        oof = pd.Series(np.nan, index=development.index, dtype="float64")
 
-    numeric_features = (
-        NUMERIC_CONTEXT
-        if feature_name == "context"
-        else NUMERIC_COMBINED
-    )
+        for fold in range(1, 6):
+            training = development.loc[folds.ne(fold)]
+            validation = development.loc[folds.eq(fold)]
+            w = training["WEIGHT"] / training["WEIGHT"].mean()
 
-    for settings in FOREST_SETTINGS:
-
-        oof = pd.Series(
-            np.nan,
-            index=development.index,
-            dtype="float64"
-        )
-
-        for fold_number in range(1, 6):
-
-            training = development.loc[
-                folds.ne(fold_number)
-            ]
-
-            validation = development.loc[
-                folds.eq(fold_number)
-            ]
-
-            normalized_weights = (
-                training["WEIGHT"] /
-                training["WEIGHT"].mean()
-            )
-
-            model = make_random_forest(
-                features,
-                numeric_features,
-                settings
-            )
-
-            model.fit(
-                training[features],
-                training["injury_involved"],
-                classifier__sample_weight=normalized_weights
-            )
-
-            probability = model.predict_proba(
-                validation[features]
-            )[:, 1]
-
-            oof.loc[validation.index] = probability
-
-            fold_score = weighted_brier(
-                validation["injury_involved"],
-                probability,
-                validation["WEIGHT"]
-            )
+            model = make_random_forest(features, NUMERIC[feature_name], settings)
+            model.fit(training[features], training["injury_involved"],
+                      classifier__sample_weight=w)
+            p = model.predict_proba(validation[features])[:, 1]
+            oof.loc[validation.index] = p
 
             rf_fold_scores.append({
-                "features": feature_name,
-                "settings": repr(settings),
-                "fold": fold_number,
-                "weighted_brier": fold_score,
+                "features": feature_name, "setting_id": s_id, "fold": fold,
+                "weighted_brier": weighted_brier(
+                    validation["injury_involved"], p, validation["WEIGHT"]),
             })
 
-        if not oof.notna().all():
-            raise ValueError(
-                "Random Forest produced incomplete predictions"
-            )
-
-        pooled_brier = weighted_brier(
-            development["injury_involved"],
-            oof,
-            development["WEIGHT"]
-        )
-
+        assert oof.notna().all(), "incomplete out-of-fold predictions"
         rf_trials.append({
-            "method": "Random Forest",
-            "features": feature_name,
-            "settings": repr(settings),
-            "pooled_weighted_brier": pooled_brier,
+            "method": "Random Forest", "features": feature_name,
+            "setting_id": s_id, "settings": repr(settings),
+            "pooled_weighted_brier": weighted_brier(
+                development["injury_involved"], oof, development["WEIGHT"]),
         })
+        rf_oof[(feature_name, s_id)] = oof
+        print(f"done: {feature_name} setting {s_id + 1}/{len(GRID)}")
 
-        rf_oof[
-            f"{feature_name}__{repr(settings)}"
-        ] = oof
-
-
-rf_results = pd.DataFrame(rf_trials).sort_values(
-    "pooled_weighted_brier"
-).reset_index(drop=True)
-
+rf_results = (pd.DataFrame(rf_trials)
+              .sort_values("pooled_weighted_brier").reset_index(drop=True))
 print(rf_results)
 
-best_rf = (
-    rf_results
-    .sort_values("pooled_weighted_brier")
-    .drop_duplicates("features")
-    .reset_index(drop=True)
-)
-
+best_rf = (rf_results.groupby("features").head(1).reset_index(drop=True))
 print(best_rf)
 
-from sklearn.metrics import (
-    roc_auc_score,
-    average_precision_score,
-    precision_score,
-    recall_score,
-    f1_score,
-)
 
-secondary_results = []
+# CELL 4
+y_dev = development["injury_involved"]
+w_dev = development["WEIGHT"]
+
+
+def best_threshold(y, p, w):
+    grid = np.arange(0.10, 0.91, 0.02)
+    scores = [f1_score(y, p >= t, sample_weight=w, zero_division=0)
+              for t in grid]
+    return float(grid[int(np.argmax(scores))])
+
+
+thresholds, secondary = {}, []
+for row in best_rf.itertuples(index=False):
+    p = rf_oof[(row.features, row.setting_id)]
+    thr = best_threshold(y_dev, p, w_dev)
+    thresholds[row.features] = thr
+    pred = p >= 0.50
+    secondary.append({
+        "features": row.features,
+        "weighted_brier": row.pooled_weighted_brier,
+        "weighted_roc_auc": roc_auc_score(y_dev, p, sample_weight=w_dev),
+        "weighted_avg_precision": average_precision_score(
+            y_dev, p, sample_weight=w_dev),
+        "precision@0.5": precision_score(
+            y_dev, pred, sample_weight=w_dev, zero_division=0),
+        "recall@0.5": recall_score(
+            y_dev, pred, sample_weight=w_dev, zero_division=0),
+        "f1@0.5": f1_score(y_dev, pred, sample_weight=w_dev, zero_division=0),
+        "tuned_threshold": thr,
+        "f1@tuned": f1_score(y_dev, p >= thr, sample_weight=w_dev,
+                             zero_division=0),
+    })
+rf_secondary = pd.DataFrame(secondary)
+print(rf_secondary.round(4))
+
+
+# CELL 5
+final_models, test_prob, test_rows = {}, {}, []
+y_test, w_test = test["injury_involved"], test["WEIGHT"]
 
 for row in best_rf.itertuples(index=False):
+    feats = FEATURE_SETS[row.features]
+    settings = GRID[row.setting_id]
+    w = development["WEIGHT"] / development["WEIGHT"].mean()
 
-    label = f"{row.features}__{row.settings}"
+    model = make_random_forest(feats, NUMERIC[row.features], settings)
+    model.fit(development[feats], y_dev, classifier__sample_weight=w)
+    p = model.predict_proba(test[feats])[:, 1]
 
-    probability = rf_oof[label]
-
-    outcome = development["injury_involved"]
-    weights = development["WEIGHT"]
-
-    prediction = probability >= 0.50
-
-    secondary_results.append({
+    final_models[row.features], test_prob[row.features] = model, p
+    thr = thresholds[row.features]
+    tn, fp, fn, tp = confusion_matrix(
+        y_test, p >= 0.50, sample_weight=w_test).ravel()
+    test_rows.append({
         "features": row.features,
-
-        "weighted_brier": row.pooled_weighted_brier,
-
-        "weighted_roc_auc": roc_auc_score(
-            outcome,
-            probability,
-            sample_weight=weights
-        ),
-
-        "weighted_average_precision": average_precision_score(
-            outcome,
-            probability,
-            sample_weight=weights
-        ),
-
-        "weighted_precision": precision_score(
-            outcome,
-            prediction,
-            sample_weight=weights,
-            zero_division=0
-        ),
-
-        "weighted_recall": recall_score(
-            outcome,
-            prediction,
-            sample_weight=weights,
-            zero_division=0
-        ),
-
-        "weighted_f1": f1_score(
-            outcome,
-            prediction,
-            sample_weight=weights,
-            zero_division=0
-        ),
+        "settings": repr(settings),
+        "weighted_brier": weighted_brier(y_test, p, w_test),
+        "weighted_roc_auc": roc_auc_score(y_test, p, sample_weight=w_test),
+        "weighted_avg_precision": average_precision_score(
+            y_test, p, sample_weight=w_test),
+        "precision@0.5": precision_score(
+            y_test, p >= 0.5, sample_weight=w_test, zero_division=0),
+        "recall@0.5": recall_score(
+            y_test, p >= 0.5, sample_weight=w_test, zero_division=0),
+        "f1@0.5": f1_score(y_test, p >= 0.5, sample_weight=w_test,
+                           zero_division=0),
+        "f1@tuned_thr": f1_score(y_test, p >= thr, sample_weight=w_test,
+                                 zero_division=0),
+        "missed_injury_share(FN)": fn / (fn + tp),
     })
+    print(row.features, "weighted confusion matrix [[TN, FP], [FN, TP]]:")
+    print(np.array([[tn, fp], [fn, tp]]).round(0))
 
-rf_secondary = pd.DataFrame(secondary_results)
+rf_test = pd.DataFrame(test_rows)
+print(rf_test.round(4))
 
-print(rf_secondary)
 
+# CELL 6
+def weighted_calibration(y, p, w, bins=10):
+    y, p, w = np.asarray(y), np.asarray(p), np.asarray(w)
+    edges = np.unique(np.quantile(p, np.linspace(0, 1, bins + 1)))
+    idx = np.clip(np.digitize(p, edges[1:-1]), 0, len(edges) - 2)
+    pred, obs = [], []
+    for b in range(len(edges) - 1):
+        m = idx == b
+        if m.any():
+            pred.append(np.average(p[m], weights=w[m]))
+            obs.append(np.average(y[m], weights=w[m]))
+    return np.array(pred), np.array(obs)
+
+
+plt.figure(figsize=(5, 5))
+for name, p in test_prob.items():
+    px, py = weighted_calibration(y_test, p, w_test)
+    plt.plot(px, py, marker="o", label=f"RF {name}")
+plt.plot([0, 1], [0, 1], "k--", label="perfect")
+plt.xlabel("Predicted injury probability (weighted)")
+plt.ylabel("Observed injury rate (weighted)")
+plt.title("Random forest calibration (test set)")
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+
+# CELL 7a
+GROUPS = {
+    "Time of crash": ["MONTH", "DAY_WEEK", "HOUR"],
+    "Light & weather": ["LGT_COND", "WEATHER"],
+    "Junction & intersection": ["RELJCT2", "TYP_INT"],
+    "Work zone": ["WRK_ZONE"],
+    "Vehicles involved": ["VE_FORMS", "PVH_INVL"],
+    "Posted speed limit": ["max_posted_mph", "speed_limit_unknown",
+                           "speed_limit_special"],
+    "Road surface": ["wet_or_water", "snow_ice_or_slush"],
+    "Road curve": ["curve"],
+    "Motorcycle / large truck": ["motorcycle", "large_truck"],
+    "Vehicle age": ["oldest_model_year", "model_year_unknown"],
+    "Pedestrian / cyclist": ["pedestrian", "pedalcyclist"],
+    "Driver ages": ["youngest_driver_age", "oldest_driver_age",
+                    "driver_age_status"],
+    "Unknown occupant role": ["unknown_occupant_role"],
+}
+assert sorted(sum(GROUPS.values(), [])) == sorted(COMBINED)
+
+
+def grouped_permutation_importance(model, X, y, w, feats, n_repeats=5):
+    rng = np.random.default_rng(SEED)
+    base = weighted_brier(y, model.predict_proba(X[feats])[:, 1], w)
+    rows = []
+    for group, cols in GROUPS.items():
+        cols = [c for c in cols if c in feats]
+        if not cols:
+            continue
+        increases = []
+        for _ in range(n_repeats):
+            Xp = X[feats].copy()
+            perm = rng.permutation(len(Xp))
+            Xp[cols] = Xp[cols].values[perm]
+            increases.append(
+                weighted_brier(y, model.predict_proba(Xp)[:, 1], w) - base)
+        rows.append({"group": group, "brier_increase": np.mean(increases),
+                     "sd": np.std(increases)})
+    return pd.DataFrame(rows).sort_values("brier_increase", ascending=False)
+
+
+perm_results = {}
+for name, model in final_models.items():
+    perm_results[name] = grouped_permutation_importance(
+        model, test, y_test, w_test, FEATURE_SETS[name])
+    print("\nImportance:", name)
+    print(perm_results[name].round(5))
+
+top = perm_results["combined"].sort_values("brier_increase")
+plt.figure(figsize=(6, 5))
+plt.barh(top["group"], top["brier_increase"], xerr=top["sd"])
+plt.xlabel("Increase in weighted Brier score when shuffled")
+plt.title("Grouped permutation importance (combined)")
+plt.tight_layout()
+plt.show()
+
+
+# CELL 7b
+psu_rows = []
+gkf = GroupKFold(n_splits=5)
+for row in best_rf.itertuples(index=False):
+    feats = FEATURE_SETS[row.features]
+    settings = GRID[row.setting_id]
+    oof = pd.Series(np.nan, index=development.index, dtype="float64")
+    for tr_idx, va_idx in gkf.split(development, y_dev,
+                                    groups=development["PSU"]):
+        tr, va = development.iloc[tr_idx], development.iloc[va_idx]
+        w = tr["WEIGHT"] / tr["WEIGHT"].mean()
+        model = make_random_forest(feats, NUMERIC[row.features], settings)
+        model.fit(tr[feats], tr["injury_involved"], classifier__sample_weight=w)
+        oof.iloc[va_idx] = model.predict_proba(va[feats])[:, 1]
+    psu_rows.append({
+        "features": row.features,
+        "random_folds_brier": row.pooled_weighted_brier,
+        "psu_grouped_brier": weighted_brier(y_dev, oof, w_dev),
+    })
+rf_psu = pd.DataFrame(psu_rows)
+print(rf_psu.round(5))
+
+
+# CELL 8
+fold_df = pd.DataFrame(rf_fold_scores)
+best_ids = dict(zip(best_rf["features"], best_rf["setting_id"]))
+selected = fold_df[fold_df.apply(
+    lambda r: r["setting_id"] == best_ids[r["features"]], axis=1)]
+paired = selected.pivot(index="fold", columns="features",
+                        values="weighted_brier")
+paired["context_minus_combined"] = paired["context"] - paired["combined"]
+print(paired.round(5))
+print("mean improvement from adding vehicle/person info:",
+      round(paired["context_minus_combined"].mean(), 5),
+      "| sd:", round(paired["context_minus_combined"].std(), 5))
+
+rf_results.to_csv("rf_results.csv", index=False)
+fold_df.to_csv("rf_fold_scores.csv", index=False)
+rf_secondary.to_csv("rf_secondary_metrics.csv", index=False)
+rf_test.to_csv("rf_test_results.csv", index=False)
+rf_psu.to_csv("rf_psu_grouped.csv", index=False)
+for name, df in perm_results.items():
+    df.to_csv(f"rf_permutation_importance_{name}.csv", index=False)
+pd.DataFrame({"CASENUM": test["CASENUM"].values,
+              **{f"rf_{k}": v for k, v in test_prob.items()}}
+             ).to_csv("rf_test_probabilities.csv", index=False)
